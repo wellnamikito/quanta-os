@@ -262,7 +262,7 @@ public final class NtfsVolume {
         e.setGroupGid(session.gid());
         e.setPermissions(directory ? 0755 : 0644);
         e.setResidentData(new byte[0]);
-        e.setFileSize(0);
+        e.setFileSize(directory ? emptyDirectorySize() : 0);
         e.getExtents().clear();
         if (directory)
             e.setDirectoryIndex(directoryTree());
@@ -359,6 +359,33 @@ public final class NtfsVolume {
      */
     public List<String> listLong(String path) {
         return listEntries(path, true);
+    }
+
+    /**
+     * Возвращает суммарный логический размер объекта и его потомков, подобно
+     * {@code du}. В отличие от {@code ls -l}, для каталога учитывается не
+     * только его B-tree индекс, но и все вложенные файлы и каталоги.
+     *
+     * @param path файл или каталог
+     * @return размер в байтах
+     */
+    public long diskUsage(String path) {
+        requireSession();
+        return diskUsage(entryFor(path));
+    }
+
+    /** Рекурсивно складывает размеры индексных файлов и обычных файлов. */
+    private long diskUsage(MftEntry entry) {
+        if (!entry.isDirectory()) {
+            Access.require(session, entry, Access.READ);
+            return entry.getFileSize();
+        }
+        Access.require(session, entry, Access.READ | Access.EXECUTE);
+        long total = directoryIndexSize(entry);
+        for (BTree.Entry<String, Integer> child : entry.getDirectoryIndex().entries()) {
+            total += diskUsage(state.entry(child.value()));
+        }
+        return total;
     }
     /** Общая часть двух вариантов ls с обязательной проверкой r+x на каталог. */
     private List<String> listEntries(String path, boolean longFormat) {
@@ -771,18 +798,23 @@ public final class NtfsVolume {
     }
     /** Выполняет BTREE_INSERT: добавляет имя и номер MFT в индекс каталога. */
     private void insertChild(int parent, String name, int record) {
-        state.entry(parent).getDirectoryIndex().put(name, record);
+        MftEntry directory = state.entry(parent);
+        directory.getDirectoryIndex().put(name, record);
+        refreshDirectorySize(directory);
     }
     /** Выполняет BTREE_REMOVE: удаляет имя из индекса родительского каталога. */
     private void removeChild(int parent, String name) {
-        state.entry(parent).getDirectoryIndex().remove(name);
+        MftEntry directory = state.entry(parent);
+        directory.getDirectoryIndex().remove(name);
+        refreshDirectorySize(directory);
     }
     /** Формирует строку, похожую на одну строку {@code ls -l}. */
     private String longEntry(MftEntry entry, String name) {
         String type = entry.isDirectory() ? "d" : "-";
+        long size = entry.isDirectory() ? directoryIndexSize(entry) : entry.getFileSize();
         return String.format("%s%s 1 %-12s %-12s %8d %s %s", type,
                 permissionText(entry.getPermissions()), userName(entry.getOwnerUid()),
-                groupName(entry.getGroupGid()), entry.getFileSize(),
+                groupName(entry.getGroupGid()), size,
                 java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
                         .withZone(java.time.ZoneId.systemDefault())
                         .format(entry.getModifiedAt()), name);
@@ -952,7 +984,7 @@ public final class NtfsVolume {
         entry.setGroupGid(gid);
         entry.setPermissions(permissions);
         entry.setResidentData(new byte[0]);
-        entry.setFileSize(0);
+        entry.setFileSize(emptyDirectorySize());
         entry.getExtents().clear();
         entry.setDirectoryIndex(directoryTree());
     }
@@ -969,7 +1001,34 @@ public final class NtfsVolume {
         e.setPermissions(0600);
         if (dir)
             e.setDirectoryIndex(directoryTree());
+        if (dir)
+            e.setFileSize(emptyDirectorySize());
         return e;
+    }
+
+    /**
+     * Логический размер минимального каталога. В Linux-подобном выводе каталог
+     * занимает хотя бы один блок индекса; для наглядности используем 4096 байт.
+     */
+    private static final int DIRECTORY_BLOCK_SIZE = 4096;
+    /** Размер пустого индекса: корневой узел B-дерева. */
+    private static long emptyDirectorySize() { return DIRECTORY_BLOCK_SIZE; }
+
+    /**
+     * Пересчитывает размер каталога как размер его B-tree-индекса.
+     * По проектированию каждый узел дерева располагается в отдельном блоке
+     * $INDEX_ALLOCATION размером 4096 байт.
+     */
+    private void refreshDirectorySize(MftEntry directory) {
+        if (!directory.isDirectory())
+            return;
+        directory.setFileSize(directoryIndexSize(directory));
+    }
+
+    /** Вычисляет размер индексного файла по числу реально занятых узлов. */
+    private long directoryIndexSize(MftEntry directory) {
+        return (long) directory.getDirectoryIndex().nodeCount()
+                * DIRECTORY_BLOCK_SIZE;
     }
     /**
      * Создаёт B-дерево каталога с порядком t из суперблока и сравнением без
