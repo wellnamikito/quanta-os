@@ -265,6 +265,73 @@ class NtfsVolumeTest {
     }
 
     /**
+     * Каталог — индексный файл: ls -l показывает минимум один логический блок,
+     * а не ноль байтов даже после добавления небольшого числа дочерних записей.
+     */
+    @Test
+    void reportsDirectoryIndexSizeInLongListing() throws Exception {
+        NtfsVolume fs = new NtfsVolume();
+        fs.format(dir.resolve("directory-size.ntfs"), 64L * 1024 * 1024,
+                "admin", "secret");
+        fs.login("admin", "secret");
+        fs.create("docs", true);
+        fs.create("docs/note.txt", false);
+        String docs = fs.listLong("/").stream()
+                .filter(line -> line.endsWith(" docs"))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(docs.matches(".*\\s+4096\\s+.*"), docs);
+        fs.unmount();
+    }
+
+    /**
+     * du складывает индекс каталога и размеры вложенных объектов, тогда как
+     * ls -l показывает только размер самого индексного файла каталога.
+     */
+    @Test
+    void reportsRecursiveDirectoryUsageSeparatelyFromLongListing() throws Exception {
+        NtfsVolume fs = new NtfsVolume();
+        fs.format(dir.resolve("directory-usage.ntfs"), 64L * 1024 * 1024,
+                "admin", "secret");
+        fs.login("admin", "secret");
+        fs.create("backup", true);
+        fs.create("backup/copy.txt", false);
+        fs.append("backup/copy.txt", "copy check");
+        assertEquals(4096, sizeFromLongLine(fs.listLong("/").stream()
+                .filter(line -> line.endsWith(" backup")).findFirst().orElseThrow()));
+        assertEquals(4106, fs.diskUsage("backup"));
+        fs.unmount();
+    }
+
+    /**
+     * Пустой каталог и каталог с неполным корнем занимают один узел по 4096
+     * байт. При 30-й записи корень B-дерева степени 15 делится: появляются
+     * новый корень и два дочерних узла, то есть 3 * 4096 байт.
+     */
+    @Test
+    void displaysNonZeroDirectoryIndexSizeInLongListing() throws Exception {
+        NtfsVolume fs = new NtfsVolume();
+        fs.format(dir.resolve("directory-size.ntfs"), 64L * 1024 * 1024,
+                "admin", "secret");
+        fs.login("admin", "secret");
+        fs.create("test", true);
+        long emptySize = sizeFromLongLine(fs.listLong("/").stream()
+                .filter(line -> line.endsWith(" test")).findFirst().orElseThrow());
+        fs.create("test/test.txt", false);
+        long filledSize = sizeFromLongLine(fs.listLong("/").stream()
+                .filter(line -> line.endsWith(" test")).findFirst().orElseThrow());
+        assertEquals(4096, emptySize);
+        assertEquals(4096, filledSize);
+        for (int i = 0; i < 29; i++) {
+            fs.create("test/entry-" + i, false);
+        }
+        long expandedSize = sizeFromLongLine(fs.listLong("/").stream()
+                .filter(line -> line.endsWith(" test")).findFirst().orElseThrow());
+        assertEquals(12288, expandedSize);
+        fs.unmount();
+    }
+
+    /**
      * В Unix создание и удаление зависят от прав каталога, а не будущего файла:
      * без {@code w+x} пользователь не может добавить запись в каталог.
      */
@@ -322,5 +389,10 @@ class NtfsVolumeTest {
                 () -> fs.chown("/home/alice/owned.txt", "admin"));
         fs.unmount();
     }
-}
 
+    /** Извлекает колонку SIZE из строки формата ls -l. */
+    private static long sizeFromLongLine(String line) {
+        String[] columns = line.trim().split("\\s+");
+        return Long.parseLong(columns[4]);
+    }
+}

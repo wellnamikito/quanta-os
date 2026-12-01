@@ -65,4 +65,19 @@ class CommandShellTest {
         assertTrue(output.contains("Процесс создан с nice=-1: PID=4"));
         assertFalse(output.contains("Неизвестная команда"));
     }
+
+    /** Команда cpuinfo описывает один логический CPU учебной модели. */
+    @Test
+    void showsCpuModelAndSchedulerParameters() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        CommandShell shell = new CommandShell(new ByteArrayInputStream(new byte[0]),
+                new PrintStream(bytes, true, StandardCharsets.UTF_8));
+
+        shell.execute("cpuinfo");
+
+        String output = bytes.toString(StandardCharsets.UTF_8);
+        assertTrue(output.contains("Логических процессоров: 1"));
+        assertTrue(output.contains("Планировщик: MLFQ"));
+        assertTrue(output.contains("Кванты очередей: 2, 4, 8 такта"));
+    }
 }
